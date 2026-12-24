@@ -1646,6 +1646,204 @@ func TestTCPOSCOREAcceptsDeregistrationResponseBeforeBackstop(t *testing.T) {
 	require.NotContains(t, cc.oscoreRequiredResponses, key)
 }
 
+// An observation can end with a final protected response (no Observe option)
+// to its registration while its Observe cancellation is still in flight. The
+// entry of the token must stay for the cancellation: its protected response is
+// still verified and delivered, and until then a plaintext response on the
+// token is refused, also when the endpoint accepts plaintext.
+func TestTCPOSCOREFinalResponseKeepsPendingObserveCancellation(t *testing.T) {
+	const masterSecret = "TCP OSCORE final response before cancellation response"
+	const token = "tcp-final"
+	key := oscore.ExchangeTrackerKey(message.Token(token))
+
+	type fixture struct {
+		cc                    *Conn
+		now                   *time.Time
+		serverContext         *oscore.Context
+		serverObserveExchange oscore.Exchange
+		serverCancelExchange  oscore.Exchange
+		clientCancelExchange  oscore.Exchange
+		// previous is the entry before the cancellation was published, which
+		// writeProtectedRequest gives rollbackTCPOSCOREWrite.
+		previous tcpOSCOREExchange
+	}
+	setup := func(t *testing.T) fixture {
+		clientContext, err := oscore.NewContext(oscore.ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			AcceptReplayStateLoss:        true,
+			MasterSecret:                 []byte(masterSecret),
+			SenderID:                     []byte("client"),
+			RecipientID:                  []byte("server"),
+		})
+		require.NoError(t, err)
+		serverContext, err := oscore.NewContext(oscore.ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			AcceptReplayStateLoss:        true,
+			MasterSecret:                 []byte(masterSecret),
+			SenderID:                     []byte("server"),
+			RecipientID:                  []byte("client"),
+		})
+		require.NoError(t, err)
+		processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+			Contexts:        []*oscore.Context{clientContext},
+			PlaintextPolicy: oscore.PlaintextAllowed,
+		})
+		require.NoError(t, err)
+
+		registrationOptions, _, err := (message.Options{}).SetObserve(nil, 0)
+		require.NoError(t, err)
+		registration, clientObserveExchange, err := clientContext.ProtectRequest(message.Message{
+			Code: codes.GET, Token: message.Token(token), Options: registrationOptions,
+		})
+		require.NoError(t, err)
+		_, serverObserveExchange, err := serverContext.UnprotectRequest(registration)
+		require.NoError(t, err)
+		cancelOptions, _, err := (message.Options{}).SetObserve([]byte{0}, 1)
+		require.NoError(t, err)
+		cancelRequest, clientCancelExchange, err := clientContext.ProtectRequest(message.Message{
+			Code: codes.GET, Token: message.Token(token), Options: cancelOptions,
+		})
+		require.NoError(t, err)
+		_, serverCancelExchange, err := serverContext.UnprotectRequest(cancelRequest)
+		require.NoError(t, err)
+
+		now := time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)
+		cc := &Conn{
+			oscoreProcessor:         processor,
+			oscoreNow:               func() time.Time { return now },
+			oscoreExchanges:         make(oscore.ExchangeTracker[tcpOSCOREExchange]),
+			oscoreRequiredResponses: oscore.NewResponseRequirements(),
+		}
+		// The state writeProtectedRequest leaves for an established
+		// observation with an Observe cancellation in flight.
+		cancelExpires := cc.oscoreObserveCancelExpiry()
+		previous := tcpOSCOREExchange{
+			context:  clientContext,
+			exchange: clientObserveExchange,
+			observe:  true,
+		}
+		next := previous
+		next.cancelContext = clientContext
+		next.cancelExchange = clientCancelExchange
+		next.cancelExpires = cancelExpires
+		cc.oscoreExchanges[key] = next
+		cc.oscoreRequiredResponses.Add(key, clientObserveExchange, time.Time{})
+		cc.oscoreRequiredResponses.Add(key, clientCancelExchange, cancelExpires)
+		return fixture{
+			cc:                    cc,
+			now:                   &now,
+			serverContext:         serverContext,
+			serverObserveExchange: serverObserveExchange,
+			serverCancelExchange:  serverCancelExchange,
+			clientCancelExchange:  clientCancelExchange,
+			previous:              previous,
+		}
+	}
+	protectedResponse := func(t *testing.T, f fixture, exchange oscore.Exchange, payload string) *pool.Message {
+		response, err := f.serverContext.ProtectResponse(message.Message{
+			Code:    codes.Content,
+			Token:   message.Token(token),
+			Payload: []byte(payload),
+		}, exchange)
+		require.NoError(t, err)
+		r := pool.NewMessage(context.Background())
+		r.SetMessage(response)
+		return r
+	}
+	plaintextResponse := func() *pool.Message {
+		r := pool.NewMessage(context.Background())
+		r.SetMessage(message.Message{Code: codes.Content, Token: message.Token(token), Payload: []byte("forged")})
+		return r
+	}
+	finalResponse := func(t *testing.T, f fixture) {
+		final := protectedResponse(t, f, f.serverObserveExchange, "final")
+		require.NoError(t, f.cc.unprotectResponse(final))
+		payload, err := final.ReadBody()
+		require.NoError(t, err)
+		require.Equal(t, []byte("final"), payload)
+	}
+
+	t.Run("cancellation response", func(t *testing.T) {
+		f := setup(t)
+		finalResponse(t, f)
+
+		require.ErrorIs(t, f.cc.unprotectResponse(plaintextResponse()), oscore.ErrOSCORERequired,
+			"a plaintext response must be refused while the cancellation is pending")
+		require.Error(t, f.cc.unprotectResponse(protectedResponse(t, f, f.serverObserveExchange, "again")),
+			"the answered exchange must no longer verify responses")
+
+		cancelResponse := protectedResponse(t, f, f.serverCancelExchange, "deregistered")
+		require.NoError(t, f.cc.unprotectResponse(cancelResponse),
+			"the protected response to the pending cancellation must be verified")
+		payload, err := cancelResponse.ReadBody()
+		require.NoError(t, err)
+		require.Equal(t, []byte("deregistered"), payload)
+		require.NotContains(t, f.cc.oscoreExchanges, key)
+		require.NotContains(t, f.cc.oscoreRequiredResponses, key)
+	})
+
+	t.Run("cancellation expires", func(t *testing.T) {
+		f := setup(t)
+		finalResponse(t, f)
+		require.Contains(t, f.cc.oscoreExchanges, key,
+			"the final response must not end the entry while the cancellation is pending")
+
+		*f.now = f.now.Add(tcpOSCOREObserveCancelBackstop)
+		f.cc.oscoreMu.Lock()
+		f.cc.expireTCPOSCOREExchangesLocked(*f.now)
+		f.cc.expireTCPOSCOREResponseRequirementsLocked(*f.now)
+		f.cc.oscoreMu.Unlock()
+		require.NotContains(t, f.cc.oscoreExchanges, key,
+			"the entry kept only for the cancellation must end with it")
+		require.NotContains(t, f.cc.oscoreRequiredResponses, key)
+	})
+
+	t.Run("unprotected error after observation release", func(t *testing.T) {
+		f := setup(t)
+		finalResponse(t, f)
+		// The observation handler releases the ended observation, which
+		// gives the entry an expiry: it is no longer an active observation.
+		f.cc.CancelObservation(message.Token(token))
+		require.False(t, f.cc.oscoreExchanges[key].activeObservation())
+
+		unprotected := pool.NewMessage(context.Background())
+		unprotected.SetMessage(message.Message{Code: codes.Unauthorized, Token: message.Token(token)})
+		require.NoError(t, f.cc.unprotectResponse(unprotected))
+		require.True(t, oscore.IsUnprotectedProcessingError(unprotected.Context()))
+
+		require.ErrorIs(t, f.cc.unprotectResponse(plaintextResponse()), oscore.ErrOSCORERequired,
+			"an unprotected error must not let a plaintext response through while the cancellation is pending")
+		cancelResponse := protectedResponse(t, f, f.serverCancelExchange, "deregistered")
+		require.NoError(t, f.cc.unprotectResponse(cancelResponse),
+			"the protected response to the pending cancellation must still be verified")
+		payload, err := cancelResponse.ReadBody()
+		require.NoError(t, err)
+		require.Equal(t, []byte("deregistered"), payload)
+		require.NotContains(t, f.cc.oscoreExchanges, key)
+	})
+
+	t.Run("cancellation write fails after final response", func(t *testing.T) {
+		f := setup(t)
+		// The cancellation is published, and its write is pending while the
+		// final response arrives.
+		finalResponse(t, f)
+		require.Contains(t, f.cc.oscoreExchanges, key)
+
+		f.cc.rollbackTCPOSCOREWrite(key, f.clientCancelExchange, f.previous, true, true)
+		require.NotContains(t, f.cc.oscoreExchanges, key,
+			"a failed cancellation must not restore the answered exchange")
+		require.NotContains(t, f.cc.oscoreRequiredResponses, key)
+
+		*f.now = f.now.Add(1000 * tcpOSCOREObserveCancelBackstop)
+		f.cc.oscoreMu.Lock()
+		f.cc.expireTCPOSCOREExchangesLocked(*f.now)
+		f.cc.expireTCPOSCOREResponseRequirementsLocked(*f.now)
+		f.cc.oscoreMu.Unlock()
+		require.NotContains(t, f.cc.oscoreExchanges, key)
+		require.NotContains(t, f.cc.oscoreRequiredResponses, key)
+	})
+}
+
 func TestTCPOSCOREUnprotectedErrorKeepsActiveObservationExchange(t *testing.T) {
 	for _, established := range []bool{false, true} {
 		t.Run(fmt.Sprintf("established=%t", established), func(t *testing.T) {
